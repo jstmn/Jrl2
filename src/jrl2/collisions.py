@@ -1,11 +1,25 @@
+"""Collision checking for jrl2 robots.
+
+- SingleSceneCollisionChecker: the robot's links against each other and against obstacles (fcl, through trimesh).
+- RobotCollisionHullsWarp (used by Robot.points_in_collision_hulls): which points lie on the robot, as an NVIDIA warp
+  GPU kernel with one thread per point. A point is on the robot when it lies inside the convex hull of any collision
+  geometry (Robot._collision_hull_planes), with every hull face pushed out by `margin_m`. Pushing the faces out grows
+  the hull by at least `margin_m` everywhere (by more near sharp edges and corners). Each thread moves its point into
+  each geometry's frame, skips the geometry when the point is outside the hull's bounding box (grown by the margin),
+  and otherwise checks the point against that hull's faces. Computed in float32.
+"""
+
 from time import time
 
 import fcl
+import numpy as np
 import trimesh
+import warp as wp
 from trimesh.collision import ContactData
 from trimesh.primitives import Box, Sphere
 
 from jrl2.robot import Robot
+from jrl2.types import NP_Q_DICT_TYPE
 
 
 class SingleSceneCollisionChecker:
@@ -151,3 +165,99 @@ class SingleSceneCollisionChecker:
                     return True, col_pairs, contacts
 
         return len(col_pairs) > 0, col_pairs, contacts
+
+
+@wp.kernel
+def _points_in_hulls_kernel(
+    points: wp.array(dtype=wp.vec3),
+    R_world_geometry: wp.array(dtype=wp.mat33),
+    t_world_geometry: wp.array(dtype=wp.vec3),
+    bounds_lo: wp.array(dtype=wp.vec3),
+    bounds_hi: wp.array(dtype=wp.vec3),
+    face_start: wp.array(dtype=wp.int32),
+    normals: wp.array(dtype=wp.vec3),
+    offsets: wp.array(dtype=wp.float32),
+    margin: float,
+    inside: wp.array(dtype=wp.bool),
+):
+    i = wp.tid()
+    p = points[i]
+    result = int(0)  # noqa: UP018, RUF046 (warp needs int() to make a variable mutable in a loop)
+    for g in range(R_world_geometry.shape[0]):
+        local = wp.transpose(R_world_geometry[g]) * (p - t_world_geometry[g])
+        lo = bounds_lo[g]
+        hi = bounds_hi[g]
+        if local[0] < lo[0] - margin or local[1] < lo[1] - margin or local[2] < lo[2] - margin:
+            continue
+        if local[0] > hi[0] + margin or local[1] > hi[1] + margin or local[2] > hi[2] + margin:
+            continue
+        in_hull = int(1)  # noqa: UP018, RUF046
+        for f in range(face_start[g], face_start[g + 1]):
+            if wp.dot(normals[f], local) > offsets[f] + margin:
+                in_hull = 0
+                break
+        if in_hull == 1:
+            result = 1
+            break
+    inside[i] = result == 1
+
+
+class RobotCollisionHullsWarp:
+    """The robot's collision hulls on a CUDA device. Call with a configuration and a warp array of points (in the
+    robot's base frame) to get which points are inside any hull, grown by `margin_m`."""
+
+    def __init__(self, robot: Robot, device: str):
+        assert device.startswith("cuda"), f"device must be a CUDA device, got {device!r}"
+        self.robot = robot
+        self.device = device
+        # (link name, geometry index within the link), in the order the flat arrays below use
+        self.geometry_keys: list[tuple[str, int]] = []
+        normals, offsets, lo, hi, face_start = [], [], [], [], [0]
+        for link_name, geometries in robot._collision_hull_planes().items():
+            for geometry_index, (n, o, bounds) in enumerate(geometries):
+                self.geometry_keys.append((link_name, geometry_index))
+                normals.append(n)
+                offsets.append(o)
+                lo.append(bounds[0])
+                hi.append(bounds[1])
+                face_start.append(face_start[-1] + len(n))
+        assert len(self.geometry_keys) > 0, f"{robot.name} has no collision geometries"
+        self.normals = wp.array(np.concatenate(normals).astype(np.float32), dtype=wp.vec3, device=device)
+        self.offsets = wp.array(np.concatenate(offsets).astype(np.float32), dtype=wp.float32, device=device)
+        self.bounds_lo = wp.array(np.stack(lo).astype(np.float32), dtype=wp.vec3, device=device)
+        self.bounds_hi = wp.array(np.stack(hi).astype(np.float32), dtype=wp.vec3, device=device)
+        self.face_start = wp.array(np.asarray(face_start, dtype=np.int32), dtype=wp.int32, device=device)
+        self.R_world_geometry = wp.zeros(len(self.geometry_keys), dtype=wp.mat33, device=device)
+        self.t_world_geometry = wp.zeros(len(self.geometry_keys), dtype=wp.vec3, device=device)
+
+    def __call__(self, q_dict: NP_Q_DICT_TYPE, points: wp.array, margin_m: float) -> wp.array:
+        """`(N,)` wp.bool array: which of the `(N,)` wp.vec3 `points` lie inside any collision hull at `q_dict`. Runs on
+        warp's current stream for the device (wrap the call in `wp.ScopedStream` to choose it)."""
+        assert points.dtype == wp.vec3, f"points must be a wp.vec3 array, got {points.dtype}"
+        assert str(points.device) == self.device, f"points are on {points.device}, the hulls on {self.device}"
+        assert margin_m >= 0.0, f"margin_m must be >= 0, got {margin_m}"
+        poses = self.robot.get_all_link_geometry_poses_non_batched(q_dict, use_visual=False, only_poses=True)
+        T = np.stack([poses[link_name][geometry_index][2] for link_name, geometry_index in self.geometry_keys])
+        self.R_world_geometry.assign(T[:, :3, :3].astype(np.float32))
+        self.t_world_geometry.assign(T[:, :3, 3].astype(np.float32))
+        inside = wp.empty(points.shape[0], dtype=wp.bool, device=self.device)
+        if points.shape[0] == 0:
+            return inside
+        wp.launch(
+            _points_in_hulls_kernel,
+            dim=points.shape[0],
+            inputs=(
+                points,
+                self.R_world_geometry,
+                self.t_world_geometry,
+                self.bounds_lo,
+                self.bounds_hi,
+                self.face_start,
+                self.normals,
+                self.offsets,
+                float(margin_m),
+            ),
+            outputs=(inside,),
+            device=self.device,
+        )
+        return inside

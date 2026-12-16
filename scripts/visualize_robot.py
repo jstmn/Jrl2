@@ -1,11 +1,11 @@
 import argparse
 
 import numpy as np
-from trimesh.primitives import Box, Sphere
-
-from jrl2.collision_detection_single_scene import SingleSceneCollisionChecker
+from jrl2.collisions import SingleSceneCollisionChecker
 from jrl2.robots import get_robot_by_name
+from jrl2.types import get_translated_pose
 from jrl2.visualization import visualize_scene
+from trimesh.primitives import Box, Sphere
 
 """
 uv run scripts/visualize_robot.py --robot panda --use_visual
@@ -15,19 +15,13 @@ uv run scripts/visualize_robot.py --robot panda --use_collision --h5_filepath '~
 """
 
 
-def _get_translated_pose(offset: np.ndarray) -> np.ndarray:
-    pose = np.eye(4)
-    pose[:3, 3] = offset
-    return pose
-
-
 OBSTACLES = {
     "spheres": [
         Sphere(center=np.array([0.5, 0, 0.25]), radius=0.125),
         Sphere(center=np.array([0.25, 0.5, 0.25]), radius=0.1),
     ],
     "boxes": [
-        Box(extents=(0.25, 0.25, 0.05), transform=_get_translated_pose(np.array([0.25, -0.4, 0.5]))),
+        Box(extents=(0.25, 0.25, 0.05), transform=get_translated_pose(np.array([0.25, -0.4, 0.5]))),
     ],
 }
 

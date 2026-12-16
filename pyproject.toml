@@ -16,6 +16,7 @@ dependencies = [
    "tqdm>=4.67.1",
    "trimesh>=4.8.0",
    "viser>=1.0.6",
+   "warp-lang>=1.19.0",
    "xacrodoc>=2.0.1",
    "yourdfpy>=0.0.58",
 ]

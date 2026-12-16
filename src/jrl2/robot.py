@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
+import warp as wp
 import yaml
 from robot_descriptions._xacro import get_urdf_path
 from robot_descriptions.loaders.yourdfpy import load_robot_description
@@ -266,6 +267,10 @@ class Robot:
             },
         }
 
+        self._hull_planes: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] | None = None
+        # warp device name -> RobotCollisionHullsWarp (the hulls uploaded to that device)
+        self._warp_hulls: dict = {}
+
         self._nominal_q = nominal_q
         if self._nominal_q is None:
             self._nominal_q = self.midpoint_configuration
@@ -466,6 +471,33 @@ class Robot:
                 mesh_pose = link_pose @ link_T_mesh
                 link_meshes[link_name].append((name, None if only_poses else geometry, mesh_pose))
         return link_meshes
+
+    def _collision_hull_planes(self) -> dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+        """For every link, (normals [F, 3], offsets [F], bounds [2, 3]) of each collision geometry's convex hull, in
+        the geometry's frame: a point p is inside the hull when normals @ p <= offsets on every face. Built once."""
+        if self._hull_planes is None:
+            self._hull_planes = {}
+            for link_name, geometries in self._geometry_cache["collision"].items():
+                self._hull_planes[link_name] = []
+                for _, geometry, _ in geometries:
+                    hull = geometry.convex_hull
+                    normals = np.asarray(hull.face_normals, dtype=np.float64)
+                    offsets = np.einsum("fi,fi->f", normals, hull.triangles[:, 0])
+                    self._hull_planes[link_name].append((normals, offsets, np.asarray(hull.bounds)))
+        return self._hull_planes
+
+    def points_in_collision_hulls(self, q_dict: NP_Q_DICT_TYPE, points: wp.array, margin_m: float) -> wp.array:
+        """`(N,)` wp.bool array: which of the `(N,)` wp.vec3 `points` (in the robot's base frame, on a CUDA device) lie
+        inside the convex hull of any collision geometry at configuration `q_dict`, with every hull face pushed out by
+        `margin_m`. Runs the warp kernel of jrl2.collisions on warp's current stream for the points' device;
+        the hulls are uploaded to that device on the first call. Convert torch tensors with `wp.from_torch(x,
+        dtype=wp.vec3)` and the result with `wp.to_torch`."""
+        from jrl2.collisions import RobotCollisionHullsWarp
+
+        device = str(points.device)
+        if device not in self._warp_hulls:
+            self._warp_hulls[device] = RobotCollisionHullsWarp(self, device)
+        return self._warp_hulls[device](q_dict, points, margin_m)
 
     def __str__(self):
         return f"Robot('{self._name}')"

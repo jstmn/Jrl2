@@ -49,7 +49,7 @@ def test_panda_zed_wrist_cam_attached_and_scaled():
 
 
 def test_panda_zed_wrist_cam_uses_own_collision_filtering_data():
-    from jrl2.collision_detection_single_scene import SingleSceneCollisionChecker
+    from jrl2.collisions import SingleSceneCollisionChecker
     from jrl2.robots import get_robot_by_name
 
     robot = get_robot_by_name("panda_zed_wrist_cam__panda_gripper")

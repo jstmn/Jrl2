@@ -6,7 +6,7 @@ import numpy as np
 import open3d as o3d
 import viser
 
-from jrl2.collision_detection_single_scene import SingleSceneCollisionChecker
+from jrl2.collisions import SingleSceneCollisionChecker
 from jrl2.robot import NP_Q_DICT_TYPE, Robot
 
 np.set_printoptions(precision=4, suppress=True)

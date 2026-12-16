@@ -2,12 +2,11 @@ from time import time
 
 import numpy as np
 import pytest
-from trimesh.primitives import Box, Sphere
-
-from jrl2.collision_detection_single_scene import SingleSceneCollisionChecker
-from jrl2.math_utils import get_translated_pose
+from jrl2.collisions import SingleSceneCollisionChecker
 from jrl2.robot import Robot
 from jrl2.robots import get_robot_by_name
+from jrl2.types import get_translated_pose
+from trimesh.primitives import Box, Sphere
 
 np.set_printoptions(precision=4, suppress=True)
 

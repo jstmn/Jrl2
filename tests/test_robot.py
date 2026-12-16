@@ -5,12 +5,12 @@ from pathlib import Path
 import kinpy as kp
 import numpy as np
 import pytest
+from jrl2.robot import Robot
+from jrl2.robots import ALL_ROBOTS
+from jrl2.types import get_translated_pose
 from scipy.spatial.transform import Rotation
 from yourdfpy import Joint, Limit, Link
 from yourdfpy import Robot as YourdfpyRobot
-
-from jrl2.robot import Robot
-from jrl2.robots import ALL_ROBOTS
 
 np.set_printoptions(precision=4, suppress=True)
 
@@ -19,12 +19,6 @@ np.set_printoptions(precision=4, suppress=True)
 uv run pytest  -W "ignore::DeprecationWarning" -W "ignore::UserWarning" --capture=no tests/test_robot.py
 
 """
-
-
-def _get_translated_pose(offset: np.ndarray) -> np.ndarray:
-    pose = np.eye(4)
-    pose[:3, 3] = offset
-    return pose
 
 
 def _get_rotated_pose(axis: np.ndarray, angle: float) -> np.ndarray:
@@ -57,13 +51,13 @@ def forward_kinematics_kinpy(kinpy_fk_chain, q_dict: dict[str, float], link_name
         (
             {"left_joint": 1.0, "right_joint": 1.0},
             {
-                "left_joint": _get_translated_pose(np.array([1.0, 0.0, 0.0])),
-                "right_joint": _get_translated_pose(np.array([1.0, 0.0, 0.0])),
+                "left_joint": get_translated_pose(np.array([1.0, 0.0, 0.0])),
+                "right_joint": get_translated_pose(np.array([1.0, 0.0, 0.0])),
             },  # origin
             {
                 "base_link": np.eye(4),
-                "left_link": _get_translated_pose(np.array([1.0, 0.0, 1.0])),
-                "right_link": _get_translated_pose(np.array([1.0, 0.0, -1.0])),
+                "left_link": get_translated_pose(np.array([1.0, 0.0, 1.0])),
+                "right_link": get_translated_pose(np.array([1.0, 0.0, -1.0])),
             },
         ),
     ]
@@ -114,26 +108,26 @@ def test_get_all_link_poses_non_batched_prismatic(mock_robot_prismatic: Robot):
         (
             {"left_joint": 0.0, "right_joint": 0.0},  # configuration
             {
-                "left_joint": _get_translated_pose(np.array([1, 1, 1])),
-                "right_joint": _get_translated_pose(np.array([1, 1, 1])),
+                "left_joint": get_translated_pose(np.array([1, 1, 1])),
+                "right_joint": get_translated_pose(np.array([1, 1, 1])),
             },  # origin
             {
                 "base_link": np.eye(4),
-                "left_link": _get_translated_pose(np.array([1, 1, 1])),
-                "right_link": _get_translated_pose(np.array([1, 1, 1])),  # ground truth poses
+                "left_link": get_translated_pose(np.array([1, 1, 1])),
+                "right_link": get_translated_pose(np.array([1, 1, 1])),  # ground truth poses
             },
         ),
         (
             {"left_joint": np.pi / 2, "right_joint": np.pi / 2},
             {
-                "left_joint": _get_translated_pose(np.array([1, 1, 1])),  # origin left
-                "right_joint": _get_translated_pose(np.array([1, 1, 1])),
+                "left_joint": get_translated_pose(np.array([1, 1, 1])),  # origin left
+                "right_joint": get_translated_pose(np.array([1, 1, 1])),
             },  # origin right
             {
                 "base_link": np.eye(4),
-                "left_link": _get_translated_pose(np.array([1.0, 1.0, 1.0]))
+                "left_link": get_translated_pose(np.array([1.0, 1.0, 1.0]))
                 @ _get_rotated_pose(axis=np.array([0, 0, 1]), angle=np.pi / 2),  # ground truth left
-                "right_link": _get_translated_pose(np.array([1.0, 1.0, 1.0]))
+                "right_link": get_translated_pose(np.array([1.0, 1.0, 1.0]))
                 @ _get_rotated_pose(axis=np.array([0, 0, 1]), angle=-np.pi / 2),  # ground truth right
             },
         ),
@@ -217,3 +211,41 @@ def test_get_all_link_poses_non_batched_matches_kinpy(robot_cls):
     finally:
         if urdf_filepath.exists():
             os.unlink(urdf_filepath)
+
+
+def test_points_in_collision_hulls():
+    """Points on each collision hull's surface are inside; points 5 cm outside a hull are outside that hull; points far
+    from the robot are outside. Hulls overlap (e.g. the fingers sit inside the hand's hull), so each geometry's
+    outside points are checked against its own hull's planes."""
+    import trimesh
+    import warp as wp
+    from jrl2.robots import Panda
+
+    if not wp.is_cuda_available():
+        pytest.skip("no CUDA device")
+    robot = Panda()
+    q = robot.nominal_q
+
+    def inside(points: np.ndarray, margin_m: float) -> np.ndarray:
+        points_wp = wp.array(points.astype(np.float32), dtype=wp.vec3, device="cuda:0")
+        return robot.points_in_collision_hulls(q, points_wp, margin_m).numpy()
+
+    surface = []
+    for _, geometries in robot.get_all_link_geometry_poses_non_batched(q, use_visual=False).items():
+        for _, geometry, world_T_geometry in geometries:
+            points, _ = trimesh.sample.sample_surface(geometry.convex_hull, 100, seed=0)
+            surface.append(trimesh.transform_points(points, world_T_geometry))
+    assert inside(np.concatenate(surface), margin_m=1e-4).all()
+
+    for link_name, geometries in robot._collision_hull_planes().items():
+        for (_, geometry, _), (normals, offsets, _) in zip(
+            robot._geometry_cache["collision"][link_name], geometries, strict=True
+        ):
+            hull = geometry.convex_hull
+            points, face_idx = trimesh.sample.sample_surface(hull, 100, seed=0)
+            outside = points + 0.05 * hull.face_normals[face_idx]
+            assert not np.all(outside @ normals.T <= offsets + 0.01, axis=1).any(), link_name
+
+    far = np.array([[10.0, 10.0, 10.0], [-5.0, 0.0, 0.0]])
+    assert not inside(far, margin_m=0.01).any()
+    assert len(inside(np.zeros((0, 3)), margin_m=0.01)) == 0

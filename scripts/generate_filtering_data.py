@@ -24,7 +24,7 @@ import os
 import yaml
 from tqdm import tqdm
 
-from jrl2.collision_detection_single_scene import SingleSceneCollisionChecker
+from jrl2.collisions import SingleSceneCollisionChecker
 from jrl2.robot import Robot
 from jrl2.robots import get_robot_by_name
 
