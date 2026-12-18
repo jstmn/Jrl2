@@ -1,7 +1,7 @@
 import importlib.resources
 
 import numpy as np
-from yourdfpy import Collision, Geometry, Joint, Link, Mesh, Visual
+from yourdfpy import Box, Collision, Geometry, Joint, Link, Mesh, Visual
 
 from jrl2.robot import Robot
 
@@ -70,14 +70,14 @@ def _mount_T_zed_mini() -> np.ndarray:
     pose[:3, 3] = mount_back_center - mount_R_zed @ zed_back_center
     return pose
 
-def _mesh_geometries(
-    name: str, mesh_filepath: str, scale: float, link_T_mesh: np.ndarray
-) -> tuple[Visual, Collision]:
+
+def _mesh_geometries(name: str, mesh_filepath: str, scale: float, link_T_mesh: np.ndarray) -> tuple[Visual, Collision]:
     geometry = Geometry(mesh=Mesh(filename=mesh_filepath, scale=np.array([scale, scale, scale])))
     return Visual(name=name, origin=link_T_mesh, geometry=geometry), Collision(
         name=name, origin=link_T_mesh, geometry=geometry
     )
-    
+
+
 class PandaZedWristCam_PandaGripper(Robot):
     """Panda with the DROID wrist camera: a ZED Mini held by a two piece printed sleeve attached to the hand.
 
@@ -95,13 +95,21 @@ class PandaZedWristCam_PandaGripper(Robot):
     ZED_MINI_LINK_NAME = "zed_mini"
     PANDA_HAND_T_HAND_CAMERA = np.eye(4)
     HAND_CAMERA_T_ZED_MINI = _mount_T_zed_mini()
+    # The ZED Mini's USB cable, collision only, as one box in the zed_mini frame (+x along the baseline, +y out of the
+    # lenses, +z up; the body spans x=[-64.8, 60.3]mm, y=[0, 30.2]mm, z=[-13.3, 13.3]mm). The cable plugs into the
+    # middle of the -x end, runs 2 in (50.8mm) further along -x, then bends back to 2.5 in (63.5mm) behind the camera
+    # (-y) and wraps to the camera's back. The box covers x=[-125.6, 0]mm, y=[-56.85, 20]mm, z=[-45, 25]mm.
+    USB_CABLE_BOX_MIN = np.array([-0.1256, -0.05685, -0.045])
+    USB_CABLE_BOX_MAX = np.array([0.0, 0.020, 0.025])
     # (filename, link_T_mesh)
     HAND_CAMERA_MESHES = [
         ("hand_camera/hand_camera_part_1.stl", _translation((0.0, 0.280 + 0.039, 0.0))),
         ("hand_camera/hand_camera_part_2.stl", _translation((0.0, 0.280, 0.0))),
     ]
 
-    def __init__(self):
+    def __init__(self, extra_links: list[tuple[Link, Joint]] | None = None):
+        """extra_links: further (link, joint) pairs to attach, e.g. a calibrated camera frame. A subclass that passes
+        them should set its own ROBOT_ID, so that its augmented URDF gets its own file."""
         asset_dir = importlib.resources.files("jrl2") / "assets" / "droid"
 
         mount_visuals, mount_collisions = [], []
@@ -119,10 +127,13 @@ class PandaZedWristCam_PandaGripper(Robot):
         )
 
         # zed_mini.stl was converted from the Stereolabs Zed_mini.step and is already in meters
-        zed_visual, zed_collision = _mesh_geometries(
-            "zed_mini.stl", str(asset_dir / "zed_mini.stl"), 1.0, np.eye(4)
+        zed_visual, zed_collision = _mesh_geometries("zed_mini.stl", str(asset_dir / "zed_mini.stl"), 1.0, np.eye(4))
+        usb_cable_area = Collision(
+            name="usb_cable_area",
+            origin=_translation((self.USB_CABLE_BOX_MIN + self.USB_CABLE_BOX_MAX) / 2),
+            geometry=Geometry(box=Box(size=self.USB_CABLE_BOX_MAX - self.USB_CABLE_BOX_MIN)),
         )
-        zed_link = Link(name=self.ZED_MINI_LINK_NAME, visuals=[zed_visual], collisions=[zed_collision])
+        zed_link = Link(name=self.ZED_MINI_LINK_NAME, visuals=[zed_visual], collisions=[zed_collision, usb_cable_area])
         zed_joint = Joint(
             name=f"{self.ZED_MINI_LINK_NAME}_joint",
             type="fixed",
@@ -135,8 +146,8 @@ class PandaZedWristCam_PandaGripper(Robot):
             nominal_q=Panda.NOMINAL_Q,
             additional_ignored_geoms=Panda.ADDITIONAL_IGNORED_GEOMS,
             robot_id=self.ROBOT_ID,
-            collision_filtering_stem=self.ROBOT_ID,
-            extra_links=[(mount_link, mount_joint), (zed_link, zed_joint)],
+            collision_filtering_stem=PandaZedWristCam_PandaGripper.ROBOT_ID,
+            extra_links=[(mount_link, mount_joint), (zed_link, zed_joint), *(extra_links or [])],
         )
 
 

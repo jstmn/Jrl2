@@ -177,13 +177,14 @@ def _points_in_hulls_kernel(
     face_start: wp.array(dtype=wp.int32),
     normals: wp.array(dtype=wp.vec3),
     offsets: wp.array(dtype=wp.float32),
-    margin: float,
+    margins: wp.array(dtype=wp.float32),
     inside: wp.array(dtype=wp.bool),
 ):
     i = wp.tid()
     p = points[i]
     result = int(0)  # noqa: UP018, RUF046 (warp needs int() to make a variable mutable in a loop)
     for g in range(R_world_geometry.shape[0]):
+        margin = margins[g]
         local = wp.transpose(R_world_geometry[g]) * (p - t_world_geometry[g])
         lo = bounds_lo[g]
         hi = bounds_hi[g]
@@ -204,7 +205,8 @@ def _points_in_hulls_kernel(
 
 class RobotCollisionHullsWarp:
     """The robot's collision hulls on a CUDA device. Call with a configuration and a warp array of points (in the
-    robot's base frame) to get which points are inside any hull, grown by `margin_m`."""
+    robot's base frame) to get which points are inside any hull, grown by `margin_m` (or, for the links named in
+    `link_margins_m`, by that link's margin)."""
 
     def __init__(self, robot: Robot, device: str):
         assert device.startswith("cuda"), f"device must be a CUDA device, got {device!r}"
@@ -229,13 +231,29 @@ class RobotCollisionHullsWarp:
         self.face_start = wp.array(np.asarray(face_start, dtype=np.int32), dtype=wp.int32, device=device)
         self.R_world_geometry = wp.zeros(len(self.geometry_keys), dtype=wp.mat33, device=device)
         self.t_world_geometry = wp.zeros(len(self.geometry_keys), dtype=wp.vec3, device=device)
+        self.margins = wp.zeros(len(self.geometry_keys), dtype=wp.float32, device=device)
 
-    def __call__(self, q_dict: NP_Q_DICT_TYPE, points: wp.array, margin_m: float) -> wp.array:
-        """`(N,)` wp.bool array: which of the `(N,)` wp.vec3 `points` lie inside any collision hull at `q_dict`. Runs on
-        warp's current stream for the device (wrap the call in `wp.ScopedStream` to choose it)."""
+    def __call__(
+        self,
+        q_dict: NP_Q_DICT_TYPE,
+        points: wp.array,
+        margin_m: float,
+        link_margins_m: dict[str, float] | None = None,
+    ) -> wp.array:
+        """`(N,)` wp.bool array: which of the `(N,)` wp.vec3 `points` lie inside any collision hull at `q_dict`. Every
+        hull is grown by `margin_m`, except those of the links in `link_margins_m` (link name -> margin), which use
+        their own margin. Runs on warp's current stream for the device (wrap the call in `wp.ScopedStream` to choose
+        it)."""
         assert points.dtype == wp.vec3, f"points must be a wp.vec3 array, got {points.dtype}"
         assert str(points.device) == self.device, f"points are on {points.device}, the hulls on {self.device}"
         assert margin_m >= 0.0, f"margin_m must be >= 0, got {margin_m}"
+        link_margins_m = {} if link_margins_m is None else link_margins_m
+        hull_links = {link_name for link_name, _ in self.geometry_keys}
+        for link_name, link_margin_m in link_margins_m.items():
+            assert link_name in hull_links, f"{link_name!r} has no collision geometry; links: {sorted(hull_links)}"
+            assert link_margin_m >= 0.0, f"margin for {link_name!r} must be >= 0, got {link_margin_m}"
+        margins = [link_margins_m.get(link_name, margin_m) for link_name, _ in self.geometry_keys]
+        self.margins.assign(np.asarray(margins, dtype=np.float32))
         poses = self.robot.get_all_link_geometry_poses_non_batched(q_dict, use_visual=False, only_poses=True)
         T = np.stack([poses[link_name][geometry_index][2] for link_name, geometry_index in self.geometry_keys])
         self.R_world_geometry.assign(T[:, :3, :3].astype(np.float32))
@@ -255,7 +273,7 @@ class RobotCollisionHullsWarp:
                 self.face_start,
                 self.normals,
                 self.offsets,
-                float(margin_m),
+                self.margins,
             ),
             outputs=(inside,),
             device=self.device,

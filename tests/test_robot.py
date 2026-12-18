@@ -249,3 +249,28 @@ def test_points_in_collision_hulls():
     far = np.array([[10.0, 10.0, 10.0], [-5.0, 0.0, 0.0]])
     assert not inside(far, margin_m=0.01).any()
     assert len(inside(np.zeros((0, 3)), margin_m=0.01)) == 0
+
+
+def test_points_in_collision_hulls_link_margins():
+    """A per-link margin replaces the shared margin for that link only: with it equal to the shared margin nothing
+    changes, a larger one adds points around that link and nowhere else, and an unknown link name is an error."""
+    import warp as wp
+    from jrl2.robots import Panda
+
+    if not wp.is_cuda_available():
+        pytest.skip("no CUDA device")
+    robot = Panda()
+    q = robot.nominal_q
+    center = robot.get_all_link_poses_non_batched(q)["panda_link6"][:3, 3]
+    points = center + np.random.default_rng(0).uniform(-0.2, 0.2, (100_000, 3))
+    points_wp = wp.array(points.astype(np.float32), dtype=wp.vec3, device="cuda:0")
+
+    shared = robot.points_in_collision_hulls(q, points_wp, 0.02).numpy()
+    same = robot.points_in_collision_hulls(q, points_wp, 0.02, {"panda_link6": 0.02}).numpy()
+    larger = robot.points_in_collision_hulls(q, points_wp, 0.02, {"panda_link6": 0.03}).numpy()
+    assert (same == shared).all()
+    assert (larger >= shared).all() and larger.sum() > shared.sum()
+    only_link6 = robot.points_in_collision_hulls(q, points_wp, 0.0, {"panda_link6": 0.03}).numpy()
+    assert (larger[~shared] <= only_link6[~shared]).all(), "added points must be near panda_link6"
+    with pytest.raises(AssertionError):
+        robot.points_in_collision_hulls(q, points_wp, 0.02, {"not_a_link": 0.03})

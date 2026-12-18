@@ -316,6 +316,9 @@ class Robot:
                 name = f"{link.name}::sphere_{sphere_count}"
             else:
                 raise ValueError(f"Link {link.name} has an unsupported geometry. Geometry: {geom}")
+            if geom.mesh is None and visual_or_collision_i.name is not None:
+                # a named primitive keeps its name (unnamed ones are numbered: box_1, cylinder_1, ...)
+                name = f"{link.name}::{visual_or_collision_i.name}"
 
             geometries.append((name, geometry, link_T_mesh))
         return geometries
@@ -360,6 +363,12 @@ class Robot:
     @property
     def actuated_joint_names(self) -> list[str]:
         return [joint.name for joint in self.actuated_joints]
+
+    @property
+    def urdf_filepath(self) -> Path:
+        """The URDF this robot was built from (for a robot with extra links, the augmented URDF written next to the
+        description's)."""
+        return self._urdf_filepath
 
     @property
     def link_names(self) -> list[str]:
@@ -486,10 +495,16 @@ class Robot:
                     self._hull_planes[link_name].append((normals, offsets, np.asarray(hull.bounds)))
         return self._hull_planes
 
-    def points_in_collision_hulls(self, q_dict: NP_Q_DICT_TYPE, points: wp.array, margin_m: float) -> wp.array:
+    def points_in_collision_hulls(
+        self,
+        q_dict: NP_Q_DICT_TYPE,
+        points: wp.array,
+        margin_m: float,
+        link_margins_m: dict[str, float] | None = None,
+    ) -> wp.array:
         """`(N,)` wp.bool array: which of the `(N,)` wp.vec3 `points` (in the robot's base frame, on a CUDA device) lie
         inside the convex hull of any collision geometry at configuration `q_dict`, with every hull face pushed out by
-        `margin_m`. Runs the warp kernel of jrl2.collisions on warp's current stream for the points' device;
+        `margin_m`, or for the links in `link_margins_m` (link name -> margin) by that link's margin. Runs the warp kernel of jrl2.collisions on warp's current stream for the points' device;
         the hulls are uploaded to that device on the first call. Convert torch tensors with `wp.from_torch(x,
         dtype=wp.vec3)` and the result with `wp.to_torch`."""
         from jrl2.collisions import RobotCollisionHullsWarp
@@ -497,7 +512,7 @@ class Robot:
         device = str(points.device)
         if device not in self._warp_hulls:
             self._warp_hulls[device] = RobotCollisionHullsWarp(self, device)
-        return self._warp_hulls[device](q_dict, points, margin_m)
+        return self._warp_hulls[device](q_dict, points, margin_m, link_margins_m)
 
     def __str__(self):
         return f"Robot('{self._name}')"
